@@ -25,6 +25,11 @@
 #include <cerrno>
 #include <cstdio>
 #include <sys/socket.h>
+#include <fcntl.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <system_error>
+#include <thread>
 #include <netinet/in.h>
 #include <netdb.h>
 
@@ -53,23 +58,33 @@ void RemoteDvrInfo::extractRemoteId(const std::string &name, std::string &o_host
 }
 
 /* start the given remote INDI driver connection.
- * exit if trouble.
+ * The server keeps running while the connection is made: messages for this driver are queued and sent once it is
+ * established. An attempt that fails or takes longer than connectTimeoutSeconds is repeated after retryDelaySeconds,
+ * as often as the maximum number of restarts (-r) allows. After that this driver is terminated.
  */
 void RemoteDvrInfo::start()
 {
-    int sockfd;
     std::string dev;
     extractRemoteId(name, host, port, dev);
 
-    /* connect */
-    sockfd = openINDIServer();
+    connectTimer.set<RemoteDvrInfo, &RemoteDvrInfo::onConnectTimeout>(this);
+    retryTimer.set<RemoteDvrInfo, &RemoteDvrInfo::onRetry>(this);
 
-    /* record flag pid, io channels, init lp and snoop list */
+    /* create the socket first, so that messages can be queued for it */
+    int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sockfd < 0)
+    {
+        log(fmt("socket(%s,%d): %s\n", host.c_str(), port, strerror(errno)));
+        failLater(0);
+        return;
+    }
+    fcntl(sockfd, F_SETFL, fcntl(sockfd, F_GETFL, 0) | O_NONBLOCK);
 
+    holdIo(true);
     this->setFds(sockfd, sockfd);
 
-    if (userConfigurableArguments->verbosity > 0)
-        log(fmt("socket=%d\n", sockfd));
+    connectError = ETIMEDOUT;
+    connectTimer.start(connectTimeoutSeconds);
 
     /* N.B. storing name now is key to limiting outbound traffic to this
      * dev.
@@ -98,44 +113,178 @@ void RemoteDvrInfo::start()
 
     Msg *mp = new Msg(nullptr, root);
 
+    /* an address needs no resolver */
+    struct in_addr address;
+    if (inet_pton(AF_INET, host.c_str(), &address) == 1)
+        connectTo(address);
+    else
+        resolveHost();
+
     // pushmsg can kill this. do at end
     pushMsg(mp);
 }
 
-int RemoteDvrInfo::openINDIServer()
+namespace
+{
+struct Resolved
+{
+    int error;
+    struct in_addr address;
+};
+}
+
+void RemoteDvrInfo::resolveHost()
+{
+    int fds[2];
+    if (pipe(fds) < 0)
+    {
+        log(fmt("pipe: %s\n", strerror(errno)));
+        failLater(0);
+        return;
+    }
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+
+    const std::string name = host;
+    const int out = fds[1];
+    try
+    {
+        /* The thread shares nothing with this object, which may be gone when the answer arrives. Writing to the
+         * closed pipe then fails, SIGPIPE being ignored.
+         */
+        std::thread([name, out]()
+        {
+            Resolved result{};
+            struct addrinfo hints, *list = nullptr;
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family   = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            result.error = getaddrinfo(name.c_str(), nullptr, &hints, &list);
+            if (result.error == 0)
+            {
+                result.address = reinterpret_cast<struct sockaddr_in *>(list->ai_addr)->sin_addr;
+                freeaddrinfo(list);
+            }
+            /* smaller than PIPE_BUF: written as a whole or not at all */
+            if (write(out, &result, sizeof(result)) < 0) {}
+            ::close(out);
+        }).detach();
+    }
+    catch (const std::system_error &e)
+    {
+        log(fmt("resolver thread: %s\n", e.what()));
+        ::close(fds[0]);
+        ::close(fds[1]);
+        failLater(0);
+        return;
+    }
+
+    resolverFd = fds[0];
+    resolving.set<RemoteDvrInfo, &RemoteDvrInfo::onResolved>(this);
+    resolving.start(resolverFd, ev::READ);
+}
+
+void RemoteDvrInfo::onResolved(ev::io &, int)
+{
+    Resolved result{};
+    bool complete = read(resolverFd, &result, sizeof(result)) == sizeof(result);
+    closeResolver();
+
+    if (!complete || result.error)
+    {
+        log(fmt("getaddrinfo(%s): %s\n", host.c_str(), complete ? gai_strerror(result.error) : "no answer"));
+        connectionFailed(0);
+        return;
+    }
+    connectTo(result.address);
+}
+
+void RemoteDvrInfo::closeResolver()
+{
+    if (resolverFd == -1)
+        return;
+    resolving.stop();
+    ::close(resolverFd);
+    resolverFd = -1;
+}
+
+void RemoteDvrInfo::connectTo(const struct in_addr &address)
 {
     struct sockaddr_in serv_addr;
-    struct hostent *hp;
-    int sockfd;
-
-    /* lookup host address */
-    hp = gethostbyname(host.c_str());
-    if (!hp)
-    {
-        log(fmt("gethostbyname(%s): %s\n", host.c_str(), strerror(errno)));
-        Bye();
-    }
-
-    /* create a socket to the INDI server */
     (void)memset((char *)&serv_addr, 0, sizeof(serv_addr));
-    serv_addr.sin_family      = AF_INET;
-    serv_addr.sin_addr.s_addr = ((struct in_addr *)(hp->h_addr_list[0]))->s_addr;
-    serv_addr.sin_port        = htons(port);
-    if ((sockfd = socket(AF_INET, SOCK_STREAM, 0)) < 0)
+    serv_addr.sin_family = AF_INET;
+    serv_addr.sin_addr   = address;
+    serv_addr.sin_port   = htons(port);
+
+    if (connect(getWFd(), (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0 && errno != EINPROGRESS)
     {
-        log(fmt("socket(%s,%d): %s\n", host.c_str(), port, strerror(errno)));
-        Bye();
+        failLater(errno);
+        return;
     }
 
-    /* connect */
-    if (connect(sockfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0)
+    connecting.set<RemoteDvrInfo, &RemoteDvrInfo::onConnected>(this);
+    connecting.start(getWFd(), ev::WRITE);
+}
+
+void RemoteDvrInfo::onConnected(ev::io &, int)
+{
+    int error = 0;
+    socklen_t length = sizeof(error);
+    if (getsockopt(getWFd(), SOL_SOCKET, SO_ERROR, &error, &length) < 0)
+        error = errno;
+    if (error)
     {
-        log(fmt("connect(%s,%d): %s\n", host.c_str(), port, strerror(errno)));
-        Bye();
+        connectionFailed(error);
+        return;
     }
 
-    /* ok */
-    return (sockfd);
+    connecting.stop();
+    connectTimer.stop();
+    if (userConfigurableArguments->verbosity > 0)
+        log(fmt("socket=%d\n", getWFd()));
+    holdIo(false);
+}
+
+void RemoteDvrInfo::failLater(int error)
+{
+    connectError = error;
+    connectTimer.stop();
+    connectTimer.start(0);
+}
+
+void RemoteDvrInfo::onConnectTimeout(ev::timer &, int)
+{
+    connectionFailed(connectError);
+}
+
+void RemoteDvrInfo::connectionFailed(int error)
+{
+    /* error is 0 when the reason has already been logged */
+    if (error)
+        log(fmt("connect(%s,%d): %s\n", host.c_str(), port, strerror(error)));
+
+    connecting.stop();
+    connectTimer.stop();
+    closeResolver();
+    setFds(-1, -1);
+    clearMsgQueue();
+
+    /* Nothing was ever received over this connection, so there is nothing to tell the clients about */
+    dev.clear();
+
+    if (restart && restarts < userConfigurableArguments->maxRestartAttempts)
+    {
+        log(fmt("trying again in %.0f s\n", retryDelaySeconds));
+        retryTimer.start(retryDelaySeconds);
+        return;
+    }
+    close();
+}
+
+void RemoteDvrInfo::onRetry(ev::timer &, int)
+{
+    /* count the restart and start a new attempt, like for any terminated driver */
+    close();
 }
 
 RemoteDvrInfo::RemoteDvrInfo(): DvrInfo(false)
@@ -148,7 +297,9 @@ RemoteDvrInfo::RemoteDvrInfo(const RemoteDvrInfo &model):
 {}
 
 RemoteDvrInfo::~RemoteDvrInfo()
-{}
+{
+    closeResolver();
+}
 
 RemoteDvrInfo * RemoteDvrInfo::clone() const
 {

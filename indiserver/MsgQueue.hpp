@@ -55,6 +55,8 @@ class MsgQueue: public Collectable
         // Position in the head message
         MsgChunckIterator nsent;
 
+        bool ioHeld = false;                      /* Messages are queued, but neither read nor written */
+
         // Handle fifo or socket case
         size_t doRead(char * buff, size_t len);
         void readFromFd();
@@ -75,6 +77,9 @@ class MsgQueue: public Collectable
         {
             return wFd;
         }
+
+        /* While held, pushMsg() queues but the fds are not watched, e.g. until a connection is established. */
+        void holdIo(bool hold);
 
         /* print key attributes and values of the given xml to stderr. */
         void traceMsg(const std::string &log, XMLEle *root);

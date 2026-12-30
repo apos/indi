@@ -359,8 +359,16 @@ void MsgQueue::pushMsg(Msg * mp)
     updateIos();
 }
 
+void MsgQueue::holdIo(bool hold)
+{
+    ioHeld = hold;
+    updateIos();
+}
+
 void MsgQueue::updateIos()
 {
+    if (ioHeld) return;
+
     if (wFd != -1)
     {
         if (msgq.empty() || !msgq.front()->requestContent(nsent))

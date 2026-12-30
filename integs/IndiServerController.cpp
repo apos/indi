@@ -26,7 +26,8 @@
 #include "IndiServerController.h"
 
 
-IndiServerController::IndiServerController() {
+IndiServerController::IndiServerController()
+{
     fifo = false;
     // Use resources unique to this process so that tests can run in parallel
     unixSocketPath = uniqueTestName("/tmp/indi-test-server");
@@ -34,34 +35,46 @@ IndiServerController::IndiServerController() {
     tcpPort = findFreeTcpPort();
 }
 
-IndiServerController::~IndiServerController() {
+IndiServerController::~IndiServerController()
+{
     // Abort any pending indi server
     kill();
     join();
-    if (fifo) {
+    if (fifo)
+    {
         unlink(fifoPath.c_str());
     }
 }
 
 
-void IndiServerController::setFifo(bool fifo) {
+void IndiServerController::setFifo(bool fifo)
+{
     this->fifo = fifo;
 }
 
-void IndiServerController::start(const std::vector<std::string> & args) {
+void IndiServerController::start(const std::vector<std::string>  &args)
+{
     ProcessController::start(INDISERVER_PATH, args);
 }
 
-void IndiServerController::startDriver(const std::string & path) {
-    std::vector<std::string> args = { "-p", std::to_string(tcpPort), "-r", "0", "-vvv" };
+void IndiServerController::setMaxRestarts(int count)
+{
+    maxRestarts = count;
+}
+
+void IndiServerController::startDriver(const std::string & path)
+{
+    std::vector<std::string> args = { "-p", std::to_string(tcpPort), "-r", std::to_string(maxRestarts), "-vvv" };
 #ifdef ENABLE_INDI_SHARED_MEMORY
     args.push_back("-u");
     args.push_back(unixSocketPath);
 #endif
 
-    if (fifo) {
+    if (fifo)
+    {
         unlink(fifoPath.c_str());
-        if (mkfifo(fifoPath.c_str(), 0600) == -1) {
+        if (mkfifo(fifoPath.c_str(), 0600) == -1)
+        {
             throw std::system_error(errno, std::generic_category(), "mkfifo");
         }
         args.push_back("-f");
@@ -72,19 +85,23 @@ void IndiServerController::startDriver(const std::string & path) {
     start(args);
 }
 
-void IndiServerController::addDriver(const std::string & driver) {
-    if (!fifo) {
+void IndiServerController::addDriver(const std::string & driver)
+{
+    if (!fifo)
+    {
         throw new std::runtime_error("Fifo is not enabled - cannot add driver");
     }
 
     int fifoFd = open(fifoPath.c_str(), O_WRONLY);
-    if (fifoFd == -1) {
+    if (fifoFd == -1)
+    {
         throw std::system_error(errno, std::generic_category(), "opening fifo");
     }
 
-    std::string cmd = "start " + driver +"\n";
+    std::string cmd = "start " + driver + "\n";
     int wr = write(fifoFd, cmd.data(), cmd.length());
-    if (wr == -1) {
+    if (wr == -1)
+    {
         auto e = errno;
         close(fifoFd);
         throw std::system_error(e, std::generic_category(), "write to fifo");
@@ -93,11 +110,38 @@ void IndiServerController::addDriver(const std::string & driver) {
     close(fifoFd);
 }
 
-std::string IndiServerController::getUnixSocketPath() const {
+void IndiServerController::stopDriver(const std::string & driver)
+{
+    if (!fifo)
+    {
+        throw new std::runtime_error("Fifo is not enabled - cannot stop driver");
+    }
+
+    int fifoFd = open(fifoPath.c_str(), O_WRONLY);
+    if (fifoFd == -1)
+    {
+        throw std::system_error(errno, std::generic_category(), "opening fifo");
+    }
+
+    std::string cmd = "stop " + driver + "\n";
+    int wr = write(fifoFd, cmd.data(), cmd.length());
+    if (wr == -1)
+    {
+        auto e = errno;
+        close(fifoFd);
+        throw std::system_error(e, std::generic_category(), "write to fifo");
+    }
+
+    close(fifoFd);
+}
+
+std::string IndiServerController::getUnixSocketPath() const
+{
     return unixSocketPath;
 }
 
-int IndiServerController::getTcpPort() const {
-  return tcpPort;
+int IndiServerController::getTcpPort() const
+{
+    return tcpPort;
 }
 

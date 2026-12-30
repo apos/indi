@@ -21,13 +21,48 @@
 #include "DvrInfo.hpp"
 
 #include <string>
+#include <ev++.h>
 
 class RemoteDvrInfo: public DvrInfo
 {
-        /* open a connection to the given host and port or die.
-         * return socket fd.
+        /* One attempt to reach the remote server:
+         *   start() -> resolve the host name -> connectTo() -> onConnected()
+         * Nothing in it blocks. While it lasts, messages for this driver are queued (holdIo).
          */
-        int openINDIServer();
+
+        /* Resolve the host name in a thread, because getaddrinfo() can block for many seconds.
+         * The thread writes its result to a pipe that the event loop watches.
+         */
+        void resolveHost();
+        void onResolved(ev::io &, int);
+        void closeResolver();
+        ev::io resolving;
+        int resolverFd = -1;
+
+        /* begin to connect, without waiting for the answer */
+        void connectTo(const struct in_addr &address);
+
+        /* The connection is established (or has failed) when the socket becomes writable. */
+        ev::io connecting;
+        void onConnected(ev::io &, int);
+
+        /* Gives up on a server that does not answer */
+        ev::timer connectTimer;
+        void onConnectTimeout(ev::timer &, int);
+
+        /* Why connectTimer ends the attempt. 0: already logged */
+        int connectError = 0;
+
+        /* End the attempt from the event loop, start() must not delete this */
+        void failLater(int error);
+
+        /* Close the socket. Try again later if the server still allows restarts (-r), otherwise terminate */
+        void connectionFailed(int error);
+        ev::timer retryTimer;
+        void onRetry(ev::timer &, int);
+
+        static constexpr double connectTimeoutSeconds = 10;
+        static constexpr double retryDelaySeconds     = 10;
 
         void extractRemoteId(const std::string &name, std::string &o_host, int &o_port, std::string &o_dev) const;
 

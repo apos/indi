@@ -192,6 +192,10 @@ void DvrInfo::q2RDrivers(const std::string &dev, Msg *mp, XMLEle *root)
         auto dp = drivers[dpId];
         if (dp == nullptr) continue;
 
+        /* no connection, e.g. a remote driver waiting for its next attempt: it must not stand for its host:port */
+        if (dp->getWFd() == -1)
+            continue;
+
         std::string remoteUid = dp->remoteServerUid();
         bool isRemote = !remoteUid.empty();
 

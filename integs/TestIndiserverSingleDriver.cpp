@@ -21,6 +21,13 @@
 #include <unistd.h>
 #include <sys/types.h>
 #include <system_error>
+#include <chrono>
+#include <string>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 
 #include "gtest/gtest.h"
 
@@ -592,3 +599,289 @@ TEST(IndiserverSingleDriver, ForwardAttachedBlobToDriver)
 
 
 #endif
+
+// A remote driver that cannot be reached must not take down a server that serves other drivers
+TEST(IndiserverSingleDriver, UnreachableRemoteDriverKeepsServerRunning)
+{
+    DriverMock fakeDriver;
+    IndiServerController indiServer;
+    indiServer.setFifo(true);
+    startFakeDev1(indiServer, fakeDriver);
+
+    // Nothing listens on port 1, and the .invalid domain never resolves
+    indiServer.addDriver("remotedev@127.0.0.1:1");
+    indiServer.addDriver("otherdev@unknown.invalid:7624");
+
+    // Give the server time to read the FIFO and to fail on both connections
+    sleep(1);
+
+    fakeDriver.ping();
+
+    IndiClientMock indiClient;
+    indiClient.connect(indiServer);
+    indiClient.ping();
+
+    indiServer.kill();
+    indiServer.join();
+}
+
+// Without a FIFO and without any other driver there is nothing left to serve
+TEST(IndiserverSingleDriver, UnreachableOnlyRemoteDriverEndsServer)
+{
+    IndiServerController indiServer;
+
+    setupSigPipe();
+
+    indiServer.startDriver("remotedev@127.0.0.1:1");
+    indiServer.waitProcessEnd(1);
+}
+
+// A server that does not answer a connection request at all: on Linux a listener whose backlog is full drops
+// further requests, like a firewall or a computer that hangs. Other systems may refuse them instead.
+#ifdef __linux__
+namespace
+{
+struct MuteServer
+{
+    int listener;
+    int filler[3];
+    std::string port;
+
+    MuteServer()
+    {
+        sockaddr_in addr{};
+        addr.sin_family      = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof(addr);
+
+        listener = socket(AF_INET, SOCK_STREAM, 0);
+        if (listener < 0 || bind(listener, (sockaddr *)&addr, sizeof(addr)) < 0 || listen(listener, 0) < 0 ||
+                getsockname(listener, (sockaddr *)&addr, &length) < 0)
+            throw std::system_error(errno, std::generic_category(), "mute server");
+        port = std::to_string(ntohs(addr.sin_port));
+
+        for (int &fd : filler)
+        {
+            fd = socket(AF_INET, SOCK_STREAM, 0);
+            fcntl(fd, F_SETFL, O_NONBLOCK);
+            connect(fd, (sockaddr *)&addr, sizeof(addr));
+        }
+        usleep(200000);
+    }
+
+    // Start answering: accept until the connection that says getProperties shows up
+    std::string firstMessage()
+    {
+        for (int attempt = 0; attempt < 8; ++attempt)
+        {
+            pollfd waiting{listener, POLLIN, 0};
+            if (poll(&waiting, 1, 8000) <= 0)
+                break;
+            int fd = accept(listener, nullptr, nullptr);
+            pollfd data{fd, POLLIN, 0};
+            char buffer[1024];
+            ssize_t got = poll(&data, 1, 1000) > 0 ? read(fd, buffer, sizeof(buffer)) : 0;
+            if (got > 0)
+            {
+                close(fd);
+                return std::string(buffer, got);
+            }
+            close(fd);
+        }
+        return "";
+    }
+
+    ~MuteServer()
+    {
+        for (int fd : filler)
+            close(fd);
+        close(listener);
+    }
+};
+
+double secondsSince(std::chrono::steady_clock::time_point start)
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+}
+
+// While a remote server does not answer, the others have to be served
+TEST(IndiserverSingleDriver, UnansweredRemoteDriverDoesNotBlockServer)
+{
+    DriverMock fakeDriver;
+    IndiServerController indiServer;
+    MuteServer mute;
+    indiServer.setFifo(true);
+    startFakeDev1(indiServer, fakeDriver);
+
+    indiServer.addDriver("remotedev@127.0.0.1:" + mute.port);
+    sleep(1);
+
+    auto start = std::chrono::steady_clock::now();
+    fakeDriver.ping();
+    IndiClientMock indiClient;
+    indiClient.connect(indiServer);
+    indiClient.ping();
+    EXPECT_LT(secondsSince(start), 3.0);
+
+    // Still served after the attempt has been given up
+    sleep(11);
+    start = std::chrono::steady_clock::now();
+    indiClient.ping();
+    EXPECT_LT(secondsSince(start), 3.0);
+
+    indiServer.kill();
+    indiServer.join();
+}
+
+// What is said to a remote driver while its connection is being made reaches it afterwards
+TEST(IndiserverSingleDriver, MessagesForRemoteDriverAreSentOnceConnected)
+{
+    DriverMock fakeDriver;
+    IndiServerController indiServer;
+    MuteServer mute;
+    indiServer.setFifo(true);
+    startFakeDev1(indiServer, fakeDriver);
+
+    indiServer.addDriver("remotedev@127.0.0.1:" + mute.port);
+    sleep(2);
+
+    std::string message = mute.firstMessage();
+    EXPECT_NE(message.find("getProperties"), std::string::npos) << message;
+    EXPECT_NE(message.find("remotedev"), std::string::npos) << message;
+
+    indiServer.kill();
+    indiServer.join();
+}
+#endif
+
+namespace
+{
+// A port for a remote server. It refuses connections until listen() is called.
+struct LaterServer
+{
+    int listener;
+    std::string port;
+
+    LaterServer()
+    {
+        sockaddr_in addr{};
+        addr.sin_family      = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof(addr);
+        listener = socket(AF_INET, SOCK_STREAM, 0);
+        if (listener < 0 || bind(listener, (sockaddr *)&addr, sizeof(addr)) < 0 ||
+                getsockname(listener, (sockaddr *)&addr, &length) < 0)
+            throw std::system_error(errno, std::generic_category(), "later server");
+        port = std::to_string(ntohs(addr.sin_port));
+    }
+
+    void listenNow()
+    {
+        if (::listen(listener, 5) < 0)
+            throw std::system_error(errno, std::generic_category(), "listen");
+    }
+
+    // What the server sends once it is connected, empty if nobody connects within the given time
+    std::string firstMessage(int seconds)
+    {
+        pollfd waiting{listener, POLLIN, 0};
+        if (poll(&waiting, 1, seconds * 1000) <= 0)
+            return "";
+        int fd = accept(listener, nullptr, nullptr);
+        pollfd data{fd, POLLIN, 0};
+        char buffer[1024];
+        ssize_t got = poll(&data, 1, 2000) > 0 ? read(fd, buffer, sizeof(buffer)) : 0;
+        close(fd);
+        return got > 0 ? std::string(buffer, got) : "";
+    }
+
+    ~LaterServer()
+    {
+        close(listener);
+    }
+};
+}
+
+// A remote server that is not there yet is tried again, as often as -r allows
+TEST(IndiserverSingleDriver, RemoteDriverIsConnectedOnceItsServerAppears)
+{
+    DriverMock fakeDriver;
+    IndiServerController indiServer;
+    LaterServer remote;
+    indiServer.setFifo(true);
+    indiServer.setMaxRestarts(10);
+    startFakeDev1(indiServer, fakeDriver);
+
+    indiServer.addDriver("remotedev@127.0.0.1:" + remote.port);
+    sleep(2);
+    remote.listenNow();
+
+    std::string message = remote.firstMessage(20);
+    EXPECT_NE(message.find("getProperties"), std::string::npos) << message;
+    EXPECT_NE(message.find("remotedev"), std::string::npos) << message;
+
+    indiServer.kill();
+    indiServer.join();
+}
+
+// The attempts end: without anything else to serve, the server ends after the last one
+TEST(IndiserverSingleDriver, UnreachableRemoteDriverIsGivenUpAfterMaximumRestarts)
+{
+    IndiServerController indiServer;
+    indiServer.setMaxRestarts(1);
+
+    setupSigPipe();
+
+    auto start = std::chrono::steady_clock::now();
+    indiServer.startDriver("remotedev@127.0.0.1:1");
+    indiServer.waitProcessEnd(1);
+
+    // one attempt, a pause, one more attempt
+    double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    EXPECT_GT(seconds, 8.0);
+    EXPECT_LT(seconds, 30.0);
+}
+
+// Stopping the driver through the FIFO also ends the attempts
+TEST(IndiserverSingleDriver, StoppedRemoteDriverIsNotTriedAgain)
+{
+    DriverMock fakeDriver;
+    IndiServerController indiServer;
+    LaterServer remote;
+    indiServer.setFifo(true);
+    indiServer.setMaxRestarts(10);
+    startFakeDev1(indiServer, fakeDriver);
+
+    const std::string driver = "remotedev@127.0.0.1:" + remote.port;
+    indiServer.addDriver(driver);
+    sleep(2);
+    indiServer.stopDriver(driver);
+    sleep(1);
+    remote.listenNow();
+
+    EXPECT_EQ(remote.firstMessage(14), "");
+
+    fakeDriver.ping();
+    indiServer.kill();
+    indiServer.join();
+}
+
+// The name of the remote host is looked up without blocking the server
+TEST(IndiserverSingleDriver, RemoteDriverGivenByHostNameIsConnected)
+{
+    DriverMock fakeDriver;
+    IndiServerController indiServer;
+    LaterServer remote;
+    remote.listenNow();
+    indiServer.setFifo(true);
+    startFakeDev1(indiServer, fakeDriver);
+
+    indiServer.addDriver("remotedev@localhost:" + remote.port);
+
+    std::string message = remote.firstMessage(10);
+    EXPECT_NE(message.find("getProperties"), std::string::npos) << message;
+
+    indiServer.kill();
+    indiServer.join();
+}
